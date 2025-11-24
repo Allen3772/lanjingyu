@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+简易中文拼音输入法
+功能：拼音输入、候选词选择、词频调整、简单学习功能
+"""
+
+import tkinter as tk
+from tkinter import ttk
+import sqlite3
+import json
+import os
+import re
+from collections import defaultdict, Counter
+import time
+
+class PinyinDictionary:
+    """拼音词典管理类"""
+    
+    def __init__(self, db_path="pinyin_dict.db"):
+        self.db_path = db_path
+        self.init_database()
+        self.load_dictionary()
+    
+    def init_database(self):
+        """初始化数据库"""
+        if not os.path.exists(self.db_path):
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            # 创建汉字拼音表
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS pinyin_mapping (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    pinyin TEXT NOT NULL,
+                    hanzi TEXT NOT NULL,
+                    frequency INTEGER DEFAULT 1,
+                    UNIQUE(pinyin, hanzi)
+                )
+            ''')
+            
+            # 创建用户词库表
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS user_dict (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    pinyin TEXT NOT NULL,
+                    word TEXT NOT NULL,
+                    frequency INTEGER DEFAULT 1,
+                    create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(pinyin, word)
+                )
+            ''')
+            
+            # 插入示例数据
+            sample_data = [
+                ('ni', '你', 100),
+                ('ni', '尼', 10),
+                ('ni', '妮', 5),
+                ('hao', '好', 100),
+                ('hao', '号', 50),
+                ('hao', '浩', 20),
+                ('nihao', '你好', 100),
+                ('zhongguo', '中国', 100),
+                ('renmin', '人民', 80),
+                ('xihuan', '喜欢', 70),
+            ]
+            
+            cursor.executemany(
+                'INSERT OR IGNORE INTO pinyin_mapping (pinyin, hanzi, frequency) VALUES (?, ?, ?)',
+                sample_data
+            )
+            
+            conn.commit()
+            conn.close()
+    
+    def load_dictionary(self):
+        """加载词典到内存"""
+        self.pinyin_map = defaultdict(list)
+        self.user_dict = defaultdict(list)
+        
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        # 加载基础词典
+        cursor.execute('SELECT pinyin, hanzi, frequency FROM pinyin_mapping')
+        for pinyin, hanzi, freq in cursor.fetchall():
+            self.pinyin_map[pinyin].append((hanzi, freq))
+        
+        # 加载用户词典
+        cursor.execute('SELECT pinyin, word, frequency FROM user_dict')
+        for pinyin, word, freq in cursor.fetchall():
+            self.user_dict[pinyin].append((word, freq))
+        
+        conn.close()
+        
+        # 按频率排序
+        for pinyin in self.pinyin_map:
+            self.pinyin_map[pinyin].sort(key=lambda x: x[1], reverse=True)
+        for pinyin in self.user_dict:
+            self.user_dict[pinyin].sort(key=lambda x: x[1], reverse=True)
+    
+    def query(self, pinyin_str, max_results=9):
+        """查询拼音对应的汉字/词语"""
+        results = []
+        
+        # 先查用户词典（优先级更高）
+        if pinyin_str in self.user_dict:
+            for word, freq in self.user_dict[pinyin_str]:
+                results.append((word, freq + 1000))  # 用户词典加权
+        
+        # 再查基础词典
+        if pinyin_str in self.pinyin_map:
+            for hanzi, freq in self.pinyin_map[pinyin_str]:
+                results.append((hanzi, freq))
+        
+        # 处理连续拼音（简单分词）
+        if len(pinyin_str) > 2 and not results:
+            # 尝试将长拼音分割成词语
+            for i in range(2, len(pinyin_str)):
+                prefix = pinyin_str[:i]
+                suffix = pinyin_str[i:]
+                
+                if prefix in self.pinyin_map and suffix in self.pinyin_map:
+                    for hanzi1, freq1 in self.pinyin_map[prefix]:
+                        for hanzi2, freq2 in self.pinyin_map[suffix]:
+                            word = hanzi1 + hanzi2
+                            # 简单频率计算
+                            freq = min(freq1, freq2)
+                            results.append((word, freq))
+                    break
+        
+        # 按频率排序并返回前max_results个结果
+        results.sort(key=lambda x: x[1], reverse=True)
+        return [word for word, freq in results[:max_results]]
+    
+    def add_user_word(self, pinyin, word):
+        """添加用户词语到词典"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            INSERT OR REPLACE INTO user_dict (pinyin, word, frequency) 
+            VALUES (?, ?, COALESCE((SELECT frequency + 1 FROM user_dict WHERE pinyin=? AND word=?), 1))
+        ''', (pinyin, word, pinyin, word))
+        
+        conn.commit()
+        conn.close()
+        
+        # 更新内存中的词典
+        self.load_dictionary()
+    
+    def update_frequency(self, pinyin, word):
+        """更新词语频率"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        # 先尝试更新用户词典
+        cursor.execute('''
+            UPDATE user_dict SET frequency = frequency + 1 
+            WHERE pinyin=? AND word=?
+        ''', (pinyin, word))
+        
+        # 如果没有更新到行，则更新基础词典
+        if cursor.rowcount == 0:
+            cursor.execute('''
+                UPDATE pinyin_mapping SET frequency = frequency + 1 
+                WHERE pinyin=? AND hanzi=?
+            ''', (pinyin, word))
+        
+        conn.commit()
+        conn.close()
+        
+        # 更新内存中的词典
+        self.load_dictionary()
+
+
+class InputMethodEngine:
+    """输入法引擎"""
+    
+    def __init__(self):
+        self.dictionary = PinyinDictionary()
+        self.current_pinyin = ""
+        self.candidates = []
+        self.selected_index = 0
+        self.is_chinese_mode = True
+        self.history = []  # 输入历史记录
+        
+    def input_key(self, key):
+        """处理按键输入"""
+        if not self.is_chinese_mode:
+            return [key], 0  # 英文模式直接返回按键
+        
+        if key.isalpha():
+            # 字母键，添加到拼音字符串
+            self.current_pinyin += key.lower()
+            self.candidates = self.dictionary.query(self.current_pinyin)
+            self.selected_index = 0
+        elif key.isdigit() and self.candidates:
+            # 数字键选择候选词
+            idx = int(key) - 1
+            if 0 <= idx < len(self.candidates):
+                return self.select_candidate(idx)
+        elif key == ' ' and self.candidates:
+            # 空格键选择第一个候选词
+            return self.select_candidate(0)
+        elif key == 'BackSpace':
+            # 退格键
+            if self.current_pinyin:
+                self.current_pinyin = self.current_pinyin[:-1]
+                self.candidates = self.dictionary.query(self.current_pinyin) if self.current_pinyin else []
+                self.selected_index = 0
+            else:
+                return ['BackSpace'], 0  # 传递退格键
+        elif key in [',', '.', '/', ';', "'", '[', ']', '\\', '-', '=']:
+            # 标点符号，直接输入
+            return [key], 0
+        
+        return [], 0
+    
+    def select_candidate(self, index):
+        """选择候选词"""
+        if index < len(self.candidates):
+            selected_word = self.candidates[index]
+            
+            # 更新词频
+            self.dictionary.update_frequency(self.current_pinyin, selected_word)
+            
+            # 记录到历史
+            self.history.append((self.current_pinyin, selected_word))
+            if len(self.history) > 100:  # 限制历史记录长度
+                self.history.pop(0)
+            
+            # 重置输入状态
+            result = selected_word
+            self.current_pinyin = ""
+            self.candidates = []
+            self.selected_index = 0
+            
+            return [result], len(selected_word)
+        
+        return [], 0
+    
+    def toggle_mode(self):
+        """切换中英文模式"""
+        self.is_chinese_mode = not self.is_chinese_mode
+        self.current_pinyin = ""
+        self.candidates = []
+        return self.is_chinese_mode
+    
+    def get_display_text(self):
+        """获取显示文本"""
+        if not self.is_chinese_mode:
+            return "", [], "EN"
+        
+        # 将拼音字符串按音节分割显示（简单实现）
+        display_pinyin = self.current_pinyin
+        if len(self.current_pinyin) > 5:
+            # 简单音节分割（实际应使用更复杂的分词算法）
+            parts = re.findall(r'[^aeiou]?[aeiou]+[^aeiou]?', self.current_pinyin)
+            display_pinyin = "'".join(parts)
+        
+        return display_pinyin, self.candidates, "CN"
+    
+    def add_user_word(self, pinyin, word):
+        """添加用户自定义词"""
+        self.dictionary.add_user_word(pinyin, word)
+
+
+class InputMethodUI:
+    """输入法用户界面"""
+    
+    def __init__(self, root):
+        self.root = root
+        self.root.title("简易中文输入法")
+        self.root.geometry("600x400")
+        
+        # 创建输入法引擎
+        self.engine = InputMethodEngine()
+        
+        # 设置样式
+        self.setup_style()
+        
+        # 创建界面
+        self.setup_ui()
+        
+        # 绑定全局按键事件
+        self.setup_key_bindings()
+        
+    def setup_style(self):
+        """设置界面样式"""
+        style = ttk.Style()
+        style.configure("TFrame", background="#f0f0f0")
+        style.configure("TButton", padding=5, font=("Microsoft YaHei", 10))
+        style.configure("TLabel", background="#f0f0f0", font=("Microsoft YaHei", 10))
+        
+    def setup_ui(self):
+        """设置用户界面"""
+        # 主框架
+        main_frame = ttk.Frame(self.root, padding="10")
+        main_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        
+        # 状态栏
+        status_frame = ttk.Frame(main_frame)
+        status_frame.grid(row=0, column=0, columnspan=10, sticky=(tk.W, tk.E))
+        
+        self.mode_label = ttk.Label(status_frame, text="中文", foreground="blue")
+        self.mode_label.grid(row=0, column=0, padx=5)
+        
+        ttk.Button(status_frame, text="中/英", command=self.toggle_mode).grid(row=0, column=1, padx=5)
+        ttk.Button(status_frame, text="设置", command=self.show_settings).grid(row=0, column=2, padx=5)
+        
+        # 拼音显示
+        ttk.Label(main_frame, text="拼音:").grid(row=1, column=0, sticky=tk.W, pady=5)
+        self.pinyin_var = tk.StringVar()
+        pinyin_entry = ttk.Entry(main_frame, textvariable=self.pinyin_var, state="readonly", width=30, font=("Microsoft YaHei", 12))
+        pinyin_entry.grid(row=1, column=1, columnspan=9, sticky=(tk.W, tk.E), pady=5)
+        
+        # 候选词区域
+        ttk.Label(main_frame, text="候选词:").grid(row=2, column=0, sticky=tk.W, pady=5)
+        
+        self.candidate_vars = []
+        self.candidate_buttons = []
+        
+        for i in range(9):
+            var = tk.StringVar()
+            self.candidate_vars.append(var)
+            
+            btn = ttk.Button(
+                main_frame, 
+                textvariable=var, 
+                command=lambda idx=i: self.select_candidate(idx),
+                width=8
+            )
+            btn.grid(row=2 + i//3, column=1 + (i%3)*3, columnspan=3, padx=2, pady=2)
+            self.candidate_buttons.append(btn)
+        
+        # 文本输入区域
+        ttk.Label(main_frame, text="输入区域:").grid(row=5, column=0, sticky=tk.W, pady=10)
+        
+        self.text_area = tk.Text(
+            main_frame, 
+            width=50, 
+            height=10, 
+            font=("Microsoft YaHei", 12),
+            wrap=tk.WORD
+        )
+        self.text_area.grid(row=6, column=0, columnspan=10, sticky=(tk.W, tk.E), pady=5)
+        
+        # 添加滚动条
+        scrollbar = ttk.Scrollbar(main_frame, orient=tk.VERTICAL, command=self.text_area.yview)
+        scrollbar.grid(row=6, column=10, sticky=(tk.N, tk.S))
+        self.text_area.configure(yscrollcommand=scrollbar.set)
+        
+        # 配置网格权重
+        main_frame.columnconfigure(1, weight=1)
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(0, weight=1)
+        
+    def setup_key_bindings(self):
+        """设置按键绑定"""
+        # 绑定数字键选择候选词
+        for i in range(1, 10):
+            self.root.bind(str(i), lambda event, idx=i-1: self.select_candidate(idx))
+        
+        # 绑定空格键选择第一个候选词
+        self.root.bind('<space>', lambda event: self.select_candidate(0))
+        
+        # 绑定字母键
+        for char in "abcdefghijklmnopqrstuvwxyz":
+            self.root.bind(char, self.handle_key_press)
+            self.root.bind(char.upper(), self.handle_key_press)
+        
+        # 绑定其他功能键
+        self.root.bind('<BackSpace>', self.handle_key_press)
+        self.root.bind('<Shift_L>', self.toggle_mode_shortcut)
+        self.root.bind('<Shift_R>', self.toggle_mode_shortcut)
+        
+        # 绑定标点符号
+        for char in [',', '.', '/', ';', "'", '[', ']', '\\', '-', '=']:
+            self.root.bind(char, self.handle_key_press)
+    
+    def handle_key_press(self, event):
+        """处理按键事件"""
+        key = event.char if event.char else event.keysym
+        
+        # 特殊键处理
+        if key == "BackSpace":
+            result, length = self.engine.input_key('BackSpace')
+            if result and result[0] == 'BackSpace':
+                # 传递退格键到文本区域
+                self.text_area.event_generate('<BackSpace>')
+            elif result:
+                # 删除已输入的文本
+                self.text_area.delete('end-2c', 'end-1c')
+        else:
+            result, length = self.engine.input_key(key)
+            
+            if result:
+                # 插入结果到文本区域
+                for word in result:
+                    self.text_area.insert(tk.END, word)
+        
+        # 更新界面显示
+        self.update_display()
+    
+    def toggle_mode_shortcut(self, event=None):
+        """切换中英文模式（快捷键）"""
+        self.toggle_mode()
+        return "break"  # 阻止事件继续传播
+    
+    def toggle_mode(self):
+        """切换中英文模式"""
+        is_chinese = self.engine.toggle_mode()
+        self.update_display()
+    
+    def select_candidate(self, index):
+        """选择候选词"""
+        result, length = self.engine.select_candidate(index)
+        
+        if result:
+            # 插入结果到文本区域
+            for word in result:
+                self.text_area.insert(tk.END, word)
+        
+        self.update_display()
+    
+    def update_display(self):
+        """更新界面显示"""
+        pinyin, candidates, mode = self.engine.get_display_text()
+        
+        # 更新拼音显示
+        self.pinyin_var.set(pinyin)
+        
+        # 更新候选词
+        for i in range(9):
+            if i < len(candidates):
+                self.candidate_vars[i].set(f"{i+1}.{candidates[i]}")
+                self.candidate_buttons[i].state(['!disabled'])
+            else:
+                self.candidate_vars[i].set("")
+                self.candidate_buttons[i].state(['disabled'])
+        
+        # 更新模式显示
+        self.mode_label.config(text="中文" if mode == "CN" else "英文")
+    
+    def show_settings(self):
+        """显示设置对话框"""
+        settings_window = tk.Toplevel(self.root)
+        settings_window.title("输入法设置")
+        settings_window.geometry("300x200")
+        
+        ttk.Label(settings_window, text="添加自定义词:").grid(row=0, column=0, padx=5, pady=5, sticky=tk.W)
+        
+        pinyin_var = tk.StringVar()
+        ttk.Entry(settings_window, textvariable=pinyin_var).grid(row=1, column=0, padx=5, pady=2, sticky=(tk.W, tk.E))
+        
+        word_var = tk.StringVar()
+        ttk.Entry(settings_window, textvariable=word_var).grid(row=1, column=1, padx=5, pady=2, sticky=(tk.W, tk.E))
+        
+        def add_custom_word():
+            pinyin = pinyin_var.get()
+            word = word_var.get()
+            if pinyin and word:
+                self.engine.add_user_word(pinyin, word)
+                pinyin_var.set("")
+                word_var.set("")
+                self.update_display()
+        
+        ttk.Button(settings_window, text="添加", command=add_custom_word).grid(row=1, column=2, padx=5, pady=2)
+        
+        settings_window.columnconfigure(0, weight=1)
+        settings_window.columnconfigure(1, weight=1)
+
+
+def main():
+    """主函数"""
+    root = tk.Tk()
+    app = InputMethodUI(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
+                          
